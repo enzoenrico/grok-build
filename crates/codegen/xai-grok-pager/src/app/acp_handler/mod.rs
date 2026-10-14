@@ -155,6 +155,7 @@ fn handle_inner(msg: AcpClientMessage, app: &mut AppView) -> bool {
     match msg {
         AcpClientMessage::SessionNotification(notif) => {
             let mut meta = NotificationMeta::from_json(notif.request.meta.as_ref());
+            tracing::info!(target: "cursor_dbg", is_replay = meta.is_replay, matched = ?find_session_match(app, &notif.request.session_id).map(|m| matches!(m, SessionMatch::Root(_))), active = ?app.active_view, "session/update in");
             let affected = match find_session_match(app, &notif.request.session_id) {
                 Some(SessionMatch::Root(id)) => {
                     let is_active = is_matched_agent_active(app, id);
