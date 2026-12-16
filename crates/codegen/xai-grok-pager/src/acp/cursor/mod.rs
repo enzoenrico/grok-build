@@ -20,8 +20,7 @@ fn cloud_handoff_notice(
     repo: Option<&cloud::CloudRepo>,
     model_id: Option<&str>,
 ) -> (String, Option<cloud::CloudAgent>) {
-    let base =
-        std::env::var("CURSOR_CLOUD_API").unwrap_or_else(|_| "https://api.cursor.com".to_owned());
+    let base = cloud::cloud_api_base();
     let outcome = match cloud::resolve_cloud_auth() {
         Err(err) => Err(err),
         Ok(auth) => match request {
@@ -88,8 +87,7 @@ fn watch_cloud_run(
 ) {
     // The stream stays open until the cloud agent finishes. Reading it here would stall the local agent.
     std::thread::spawn(move || {
-        let base = std::env::var("CURSOR_CLOUD_API")
-            .unwrap_or_else(|_| "https://api.cursor.com".to_owned());
+        let base = cloud::cloud_api_base();
         let mut saw_assistant = false;
         let result = (|| {
             let auth = cloud::resolve_cloud_auth()?;

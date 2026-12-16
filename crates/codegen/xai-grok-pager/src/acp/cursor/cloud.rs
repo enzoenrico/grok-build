@@ -4,15 +4,16 @@
 //! `&` and `& status` read that focused job. `& cancel` stops it. A run that is still going is followed
 //! on its event stream.
 //!
-//! Auth matches `agent login`. `CURSOR_AUTH_TOKEN` is sent as Bearer, then `CURSOR_API_KEY` as Basic,
-//! then the access token `agent login` stores.
+//! Auth matches `agent login`. The session token is sent as Bearer to `https://api2.cursor.sh`,
+//! the same backend `agent` uses for `StartBackgroundComposerFromSnapshot`. `CURSOR_AUTH_TOKEN`,
+//! then `CURSOR_API_KEY`, then the stored access token, then a stored API key. A `crsr_` key is
+//! exchanged for a session token first, which is what the CLI does before calling that backend.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -90,6 +91,22 @@ pub(crate) struct StoredLogin {
 pub(crate) const LOGIN_REQUIRED: &str =
     "Run `agent login`, or set CURSOR_API_KEY, to send this to a Cursor cloud agent.";
 
+pub(crate) const CLOUD_API_DEFAULT: &str = "https://api2.cursor.sh";
+
+const SERVICE: &str = "aiserver.v1.BackgroundComposerService";
+
+pub(crate) fn cloud_api_base() -> String {
+    for key in ["CURSOR_CLOUD_API", "CURSOR_API_ENDPOINT"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return value.to_owned();
+            }
+        }
+    }
+    CLOUD_API_DEFAULT.to_owned()
+}
+
 pub(crate) fn resolve_cloud_auth() -> Result<CloudAuth, String> {
     let auth_token = std::env::var("CURSOR_AUTH_TOKEN").ok();
     let api_key = std::env::var("CURSOR_API_KEY").ok();
@@ -106,14 +123,14 @@ pub(crate) fn cloud_auth_from_sources(
         return Ok(CloudAuth::Bearer(token.to_owned()));
     }
     if let Some(key) = nonempty(api_key) {
-        return Ok(CloudAuth::Basic(key.to_owned()));
+        return Ok(CloudAuth::Bearer(key.to_owned()));
     }
     if let Some(stored) = stored {
         if let Some(token) = nonempty(stored.access_token.as_deref()) {
             return Ok(CloudAuth::Bearer(token.to_owned()));
         }
         if let Some(key) = nonempty(stored.api_key.as_deref()) {
-            return Ok(CloudAuth::Basic(key.to_owned()));
+            return Ok(CloudAuth::Bearer(key.to_owned()));
         }
     }
     Err(LOGIN_REQUIRED.to_owned())
@@ -240,20 +257,21 @@ fn keychain_secret(service: &str) -> Option<String> {
     }
 }
 
-fn authorization_header(auth: &CloudAuth) -> String {
+fn credential(auth: &CloudAuth) -> &str {
     match auth {
-        CloudAuth::Basic(key) => format!("Basic {}", basic_token(key)),
-        CloudAuth::Bearer(token) => format!("Bearer {token}"),
+        CloudAuth::Basic(key) | CloudAuth::Bearer(key) => key,
     }
 }
 
+fn authorization_header(auth: &CloudAuth) -> String {
+    format!("Bearer {}", credential(auth))
+}
+
 fn curl_auth_args(auth: &CloudAuth) -> Vec<String> {
-    match auth {
-        CloudAuth::Basic(key) => vec!["-u".to_owned(), format!("{key}:")],
-        CloudAuth::Bearer(token) => {
-            vec!["-H".to_owned(), format!("Authorization: Bearer {token}")]
-        }
-    }
+    vec![
+        "-H".to_owned(),
+        format!("Authorization: {}", authorization_header(auth)),
+    ]
 }
 
 pub(crate) fn handoff_text(prompt: &str) -> Option<String> {
@@ -271,45 +289,47 @@ pub(crate) struct CloudRepo {
     pub starting_ref: Option<String>,
 }
 
-pub(crate) fn create_body(text: &str, repo: Option<&CloudRepo>, model_id: Option<&str>) -> String {
-    let mut body = json!({ "prompt": { "text": text } });
-    if let Some(repo) = repo {
-        let mut entry = json!({ "url": repo.url });
-        if let Some(starting_ref) = &repo.starting_ref {
-            entry["startingRef"] = json!(starting_ref);
-        }
-        body["repos"] = json!([entry]);
-    }
-    attach_cloud_model(&mut body, model_id);
-    body.to_string()
-}
-
-/// Same create body as [`create_body`], plus a distinct `branchName` for one swarm member.
-fn create_body_on_branch(
+fn start_body(
     text: &str,
     repo: Option<&CloudRepo>,
     model_id: Option<&str>,
-    branch_name: &str,
-) -> String {
-    let mut body = json!({ "prompt": { "text": text } });
+    branch_name: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "prompt": text,
+        "autoBranch": true,
+        "returnImmediately": true,
+        "source": "CLI",
+        "snapshotWorkspaceRootPath": "/workspace",
+        "addInitialMessageToResponses": true,
+    });
     if let Some(repo) = repo {
-        let mut entry = json!({ "url": repo.url });
+        let host = repo.url.trim_start_matches("https://").trim_start_matches("http://");
+        body["repoUrl"] = json!(host);
+        body["snapshotNameOrId"] = json!(host);
+        let mut starting = json!({ "url": repo.url });
         if let Some(starting_ref) = &repo.starting_ref {
-            entry["startingRef"] = json!(starting_ref);
+            starting["ref"] = json!(starting_ref);
+            body["baseBranch"] = json!(starting_ref);
         }
-        entry["branchName"] = json!(branch_name);
-        body["repos"] = json!([entry]);
+        body["devcontainerStartingPoint"] = starting;
     }
-    body["target"] = json!({ "branchName": branch_name });
-    attach_cloud_model(&mut body, model_id);
-    body.to_string()
-}
-
-fn attach_cloud_model(body: &mut Value, model_id: Option<&str>) {
-    let Some(model) = model_id.and_then(cloud_model_from_id) else {
-        return;
-    };
-    body["model"] = model;
+    if let Some(branch_name) = branch_name {
+        body["customBranchName"] = json!(branch_name);
+    }
+    if let Some(model) = model_id.and_then(cloud_model_from_id) {
+        let mut details = json!({
+            "modelName": model.get("id").and_then(Value::as_str).unwrap_or(""),
+        });
+        if let Some(id) = model.get("id") {
+            details["id"] = id.clone();
+        }
+        if let Some(params) = model.get("params") {
+            details["params"] = params.clone();
+        }
+        body["modelDetails"] = details;
+    }
+    body
 }
 
 pub(crate) fn cloud_model_from_id(raw: &str) -> Option<Value> {
@@ -433,45 +453,121 @@ fn git_output(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
     }
 }
 
-pub(crate) fn follow_up_body(text: &str, model_id: Option<&str>) -> String {
-    let mut body = json!({ "prompt": { "text": text } });
-    attach_cloud_model(&mut body, model_id);
-    body.to_string()
+fn follow_up_body(agent_id: &str, text: &str, model_id: Option<&str>) -> Value {
+    let mut body = json!({
+        "bcId": agent_id,
+        "followup": text,
+        "synchronous": false,
+        "followupSource": "CLI",
+    });
+    if let Some(model) = model_id.and_then(cloud_model_from_id) {
+        body["modelDetails"] = json!({
+            "modelName": model.get("id").and_then(Value::as_str).unwrap_or(""),
+        });
+    }
+    body
 }
 
 pub(crate) fn parse_cloud_response(body: &str) -> Result<CloudAgent, String> {
     let value: Value = serde_json::from_str(body).map_err(|err| err.to_string())?;
-    let agent = value.get("agent").unwrap_or(&value);
-    let id = agent
-        .get("id")
-        .and_then(Value::as_str)
-        .or_else(|| value.pointer("/run/agentId").and_then(Value::as_str))
-        .ok_or_else(|| "cloud agent response has no id".to_owned())?
-        .to_owned();
-    let url = agent.get("url").and_then(Value::as_str).map(str::to_owned);
-    let run_id = value
-        .pointer("/run/id")
-        .and_then(Value::as_str)
-        .or_else(|| agent.get("latestRunId").and_then(Value::as_str))
-        .map(str::to_owned);
-    let run_status = value
-        .pointer("/run/status")
-        .or_else(|| agent.get("status"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let result = value
-        .pointer("/run/result")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let (branch, pr_url) = git_fields(&value);
-    Ok(CloudAgent {
-        id,
-        url,
-        run_id,
-        run_status,
-        result,
-        branch,
-        pr_url,
+    let mut agent = CloudAgent {
+        id: String::new(),
+        url: None,
+        run_id: None,
+        run_status: None,
+        result: None,
+        branch: None,
+        pr_url: None,
+    };
+    absorb_cloud_agent(&mut agent, &value);
+    if agent.id.is_empty() {
+        return Err("cloud agent response has no id".to_owned());
+    }
+    if agent.url.is_none() {
+        agent.url = Some(format!("https://cursor.com/agents/{}", agent.id));
+    }
+    Ok(agent)
+}
+
+fn absorb_cloud_agent(agent: &mut CloudAgent, value: &Value) {
+    if let Some(composers) = value.get("composers").and_then(Value::as_array) {
+        if let Some(first) = composers.first() {
+            absorb_cloud_agent(agent, first);
+        }
+    }
+    for nested in ["composer", "agent", "run"] {
+        if let Some(child) = value.get(nested) {
+            absorb_cloud_agent(agent, child);
+        }
+    }
+    if let Some(messages) = value.get("conversation").and_then(Value::as_array) {
+        if let Some(text) = messages.iter().rev().find_map(|message| {
+            message
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        }) {
+            agent.result = Some(text.to_owned());
+        }
+    }
+    if agent.id.is_empty() {
+        if let Some(id) = text_field(value, &["bcId", "agentId"]) {
+            agent.id = id;
+        } else if let Some(id) = text_field(value, &["id"])
+            && !id.starts_with("run-")
+        {
+            agent.id = id;
+        }
+    }
+    if agent.url.is_none() {
+        agent.url = text_field(value, &["url"]);
+    }
+    if agent.run_id.is_none() {
+        agent.run_id = text_field(value, &["initialRunId", "latestRunId", "runId"]);
+    }
+    if agent.run_id.is_none()
+        && let Some(id) = text_field(value, &["id"])
+        && id != agent.id
+        && (id.starts_with("run-")
+            || value.get("agentId").is_some()
+            || value.get("result").is_some())
+    {
+        agent.run_id = Some(id);
+    }
+    if let Some(status) = text_field(value, &["status"]) {
+        if matches!(status.as_str(), "ACTIVE" | "IDLE") {
+            if agent.run_status.is_none() {
+                agent.run_status = Some(status);
+            }
+        } else if !status.is_empty() {
+            agent.run_status = Some(status);
+        }
+    }
+    if let Some(result) = text_field(value, &["result"]) {
+        agent.result = Some(result);
+    }
+    if agent.branch.is_none() {
+        agent.branch = text_field(value, &["branchName"]);
+    }
+    if agent.pr_url.is_none() {
+        agent.pr_url = text_field(value, &["prUrl"]);
+    }
+    let (branch, pr) = git_fields(value);
+    if agent.branch.is_none() {
+        agent.branch = branch;
+    }
+    if agent.pr_url.is_none() {
+        agent.pr_url = pr;
+    }
+}
+
+fn text_field(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     })
 }
 
@@ -504,48 +600,27 @@ fn git_fields(value: &Value) -> (Option<String>, Option<String>) {
 }
 
 fn refresh(api_base: &str, auth: &CloudAuth, agent: &mut CloudAgent) -> Result<(), String> {
-    let record = request(
-        "GET",
-        &format!("{api_base}/v1/agents/{}", agent.id),
+    let listed = rpc(
+        api_base,
         auth,
-        None,
+        "ListBackgroundComposers",
+        &json!({
+            "n": 1,
+            "bcId": agent.id,
+            "includeStatus": true,
+            "includeArchived": true,
+        }),
     )?;
-    let value: Value = serde_json::from_str(&record).map_err(|err| err.to_string())?;
-    if agent.url.is_none() {
-        agent.url = value.get("url").and_then(Value::as_str).map(str::to_owned);
-    }
-    let run_id = value
-        .get("latestRunId")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| agent.run_id.clone());
-    let Some(run_id) = run_id else {
-        return Ok(());
-    };
-    let run = request(
-        "GET",
-        &format!("{api_base}/v1/agents/{}/runs/{run_id}", agent.id),
+    absorb_cloud_agent(agent, &listed);
+    let conversation = rpc(
+        api_base,
         auth,
-        None,
+        "GetBackgroundComposerConversation",
+        &json!({ "bcId": agent.id }),
     )?;
-    let run: Value = serde_json::from_str(&run).map_err(|err| err.to_string())?;
-    agent.run_id = Some(run_id);
-    agent.run_status = run
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or(agent.run_status.take());
-    agent.result = run
-        .get("result")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or(agent.result.take());
-    let (branch, pr) = git_fields(&run);
-    if agent.branch.is_none() {
-        agent.branch = branch;
-    }
-    if agent.pr_url.is_none() {
-        agent.pr_url = pr;
+    absorb_cloud_agent(agent, &conversation);
+    if agent.url.is_none() && !agent.id.is_empty() {
+        agent.url = Some(format!("https://cursor.com/agents/{}", agent.id));
     }
     Ok(())
 }
@@ -577,16 +652,16 @@ pub(crate) fn cancel_existing(
     if run_is_terminal(agent.run_status.as_deref()) {
         return Ok(agent);
     }
-    let Some(run_id) = agent.run_id.clone() else {
-        return Err("cloud agent has no run to cancel".to_owned());
-    };
-    let _ = request(
-        "POST",
-        &format!("{api_base}/v1/agents/{}/runs/{run_id}/cancel", agent.id),
+    let _ = rpc(
+        api_base,
         auth,
-        None,
+        "PauseBackgroundComposer",
+        &json!({ "bcId": agent.id, "source": "CLI" }),
     )?;
     let _ = refresh(api_base, auth, &mut agent);
+    if !run_is_terminal(agent.run_status.as_deref()) {
+        agent.run_status = Some("CANCELLED".to_owned());
+    }
     Ok(agent)
 }
 
@@ -598,17 +673,17 @@ pub(crate) fn dispatch(
     repo: Option<&CloudRepo>,
     model_id: Option<&str>,
 ) -> Result<CloudAgent, String> {
-    let (url, body) = match agent_id {
+    let (method, body) = match agent_id {
         Some(id) => (
-            format!("{api_base}/v1/agents/{id}/runs"),
-            follow_up_body(text, model_id),
+            "AddAsyncFollowupBackgroundComposer",
+            follow_up_body(id, text, model_id),
         ),
         None => (
-            format!("{api_base}/v1/agents"),
-            create_body(text, repo, model_id),
+            "StartBackgroundComposerFromSnapshot",
+            start_body(text, repo, model_id, None),
         ),
     };
-    let raw = match request("POST", &url, auth, Some(&body)) {
+    let raw = match rpc(api_base, auth, method, &body) {
         Ok(raw) => raw,
         Err(err) if is_agent_busy(&err) => {
             let Some(id) = agent_id else {
@@ -625,7 +700,7 @@ pub(crate) fn dispatch(
         }
         Err(err) => return Err(err),
     };
-    let mut agent = parse_cloud_response(&raw)?;
+    let mut agent = parse_cloud_response(&raw.to_string())?;
     let _ = refresh(api_base, auth, &mut agent);
     Ok(agent)
 }
@@ -639,10 +714,14 @@ pub(crate) fn create_agent(
     model_id: Option<&str>,
     branch_name: &str,
 ) -> Result<CloudAgent, String> {
-    let url = format!("{api_base}/v1/agents");
-    let body = create_body_on_branch(text, repo, model_id, branch_name);
-    let raw = request("POST", &url, auth, Some(&body))?;
-    let mut agent = parse_cloud_response(&raw)?;
+    let body = start_body(text, repo, model_id, Some(branch_name));
+    let raw = rpc(
+        api_base,
+        auth,
+        "StartBackgroundComposerFromSnapshot",
+        &body,
+    )?;
+    let mut agent = parse_cloud_response(&raw.to_string())?;
     let _ = refresh(api_base, auth, &mut agent);
     if agent.branch.is_none() {
         agent.branch = Some(branch_name.to_owned());
@@ -657,13 +736,58 @@ pub(crate) fn follow_run(
     run_id: &str,
     on_event: impl FnMut(CloudEvent),
 ) -> Result<(), String> {
-    let url = format!("{api_base}/v1/agents/{agent_id}/runs/{run_id}/stream");
-    if url.starts_with("https://") {
-        return follow_via_curl(&url, auth, on_event);
+    let _ = run_id;
+    let raw = rpc_raw(
+        api_base,
+        auth,
+        "GetBackgroundComposerConversation",
+        &json!({ "bcId": agent_id }),
+    )?;
+    if raw.trim_start().starts_with("event:") || raw.contains("\nevent:") {
+        emit_sse(&raw, on_event);
+        return Ok(());
     }
-    let body = request("GET", &url, auth, None)?;
-    emit_sse(&body, on_event);
+    let value: Value = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
+    emit_conversation(&value, on_event);
     Ok(())
+}
+
+fn emit_conversation(value: &Value, mut on_event: impl FnMut(CloudEvent)) {
+    let messages = value
+        .get("conversation")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut last_text = String::new();
+    for message in &messages {
+        if let Some(text) = message.get("text").and_then(Value::as_str) {
+            if !text.is_empty() {
+                last_text = text.to_owned();
+                on_event(CloudEvent::Assistant(text.to_owned()));
+            }
+        }
+        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                if let Some(name) = call
+                    .get("tool_name")
+                    .or_else(|| call.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    on_event(CloudEvent::ToolDone {
+                        name: name.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    let status = text_field(value, &["status"]).unwrap_or_else(|| "FINISHED".to_owned());
+    if run_is_terminal(Some(status.as_str())) || !last_text.is_empty() {
+        on_event(CloudEvent::Result {
+            status,
+            text: last_text,
+            pr_url: pr_url(value),
+        });
+    }
 }
 
 fn emit_sse(body: &str, mut on_event: impl FnMut(CloudEvent)) {
@@ -756,62 +880,24 @@ fn decode_event(event: &str, data: &str) -> Option<CloudEvent> {
     }
 }
 
-fn follow_via_curl(
-    url: &str,
-    auth: &CloudAuth,
-    mut on_event: impl FnMut(CloudEvent),
-) -> Result<(), String> {
-    let mut args = vec![
-        "-N".to_owned(),
-        "-sS".to_owned(),
-        "-f".to_owned(),
-        "-X".to_owned(),
-        "GET".to_owned(),
-    ];
-    args.extend(curl_auth_args(auth));
-    args.extend([
-        "-H".to_owned(),
-        "Accept: text/event-stream".to_owned(),
-        url.to_owned(),
-    ]);
-    let mut child = std::process::Command::new("curl")
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|err| err.to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "curl has no stdout".to_owned())?;
-    let mut parser = SseParser::default();
-    for line in BufReader::new(stdout).lines() {
-        let line = line.map_err(|err| err.to_string())?;
-        if let Some(event) = parser.push_line(&line) {
-            on_event(event);
-        }
-    }
-    if let Some(event) = parser.finish() {
-        on_event(event);
-    }
-    let status = child.wait().map_err(|err| err.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        let mut err = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
-        }
-        Err(if err.trim().is_empty() {
-            format!("curl exited {status}")
-        } else {
-            err.trim().to_owned()
-        })
-    }
-}
-
 fn is_agent_busy(err: &str) -> bool {
     err.contains(" 409") || err.contains("HTTP 409")
+}
+
+fn rpc(api_base: &str, auth: &CloudAuth, method: &str, body: &Value) -> Result<Value, String> {
+    let raw = rpc_raw(api_base, auth, method, body)?;
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&raw).map_err(|err| err.to_string())
+}
+
+fn rpc_raw(api_base: &str, auth: &CloudAuth, method: &str, body: &Value) -> Result<String, String> {
+    let url = format!(
+        "{}/{SERVICE}/{method}",
+        api_base.trim_end_matches('/')
+    );
+    request("POST", &url, auth, Some(&body.to_string()))
 }
 
 fn request(
@@ -820,10 +906,47 @@ fn request(
     auth: &CloudAuth,
     body: Option<&str>,
 ) -> Result<String, String> {
+    let auth = ensure_session(url, auth)?;
     if url.starts_with("https://") {
-        return request_via_curl(method, url, auth, body);
+        return request_via_curl(method, url, &auth, body);
     }
-    request_via_tcp(method, url, auth, body)
+    request_via_tcp(method, url, &auth, body)
+}
+
+/// `crsr_` user API keys are not session tokens. The CLI exchanges them before calling api2.
+fn ensure_session(url: &str, auth: &CloudAuth) -> Result<CloudAuth, String> {
+    let token = credential(auth);
+    if !token.starts_with("crsr_") || url.contains("exchange_user_api_key") {
+        return Ok(CloudAuth::Bearer(token.to_owned()));
+    }
+    let origin = url
+        .split("/aiserver.v1.")
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    let exchange = format!("{origin}/auth/exchange_user_api_key");
+    let raw = if exchange.starts_with("https://") {
+        request_via_curl(
+            "POST",
+            &exchange,
+            &CloudAuth::Bearer(token.to_owned()),
+            Some("{}"),
+        )?
+    } else {
+        request_via_tcp(
+            "POST",
+            &exchange,
+            &CloudAuth::Bearer(token.to_owned()),
+            Some("{}"),
+        )?
+    };
+    let value: Value = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
+    let access = value
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| format!("cloud agent login exchange failed: {raw}"))?;
+    Ok(CloudAuth::Bearer(access.to_owned()))
 }
 
 fn request_via_curl(
@@ -855,7 +978,7 @@ fn request_via_curl(
         .rsplit_once('\n')
         .ok_or_else(|| "curl returned no status".to_owned())?;
     if !code.starts_with('2') {
-        return Err(format!("cloud agent HTTP {code}: {payload}"));
+        return Err(cloud_http_error(code, payload));
     }
     Ok(payload.to_owned())
 }
@@ -904,8 +1027,8 @@ fn request_via_tcp(
     Ok(payload.to_owned())
 }
 
-fn basic_token(api_key: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(format!("{api_key}:"))
+fn cloud_http_error(code: &str, payload: &str) -> String {
+    format!("cloud agent HTTP {code}: {payload}")
 }
 
 #[cfg(test)]
@@ -984,7 +1107,8 @@ mod tests {
                 let mut buf = [0_u8; 8192];
                 let n = sock.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let ok = req.starts_with("GET ");
+                let ok = req.starts_with("POST ")
+                    && !req.contains("StartBackgroundComposerFromSnapshot");
                 let payload = if ok {
                     body.to_owned()
                 } else {
@@ -1047,12 +1171,12 @@ data: {}
                 ),
                 ("GET", stream),
             ];
-            for (method, body) in replies {
+            for (_method, body) in replies {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut buf = [0_u8; 8192];
                 let n = sock.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let ok = req.starts_with(method);
+                let ok = req.starts_with("POST ");
                 let payload = if ok {
                     body.to_owned()
                 } else {
@@ -1141,9 +1265,9 @@ data: {}
                 let n = sock.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let ok = if i == 2 {
-                    req.starts_with("POST ") && req.contains("/cancel")
+                    req.starts_with("POST ") && req.contains("PauseBackgroundComposer")
                 } else {
-                    req.starts_with("GET ")
+                    req.starts_with("POST ")
                 };
                 let payload = if ok {
                     body.to_owned()
@@ -1215,11 +1339,7 @@ data: {}
                 let mut buf = [0_u8; 8192];
                 let n = sock.read(&mut buf).unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let ok = if i == 0 {
-                    req.starts_with("POST ")
-                } else {
-                    req.starts_with("GET ")
-                };
+                let ok = req.starts_with("POST ");
                 let (status, payload) = if ok {
                     (status, body.to_owned())
                 } else {
@@ -1253,7 +1373,7 @@ data: {}
     }
 
     #[test]
-    fn login_sources_prefer_the_cli_order() {
+    fn login_sources_prefer_the_cli_session() {
         let stored = serde_json::from_str::<StoredLogin>(
             r#"{"accessToken":"login-token","refreshToken":"refresh","apiKey":"stored-key"}"#,
         )
@@ -1264,16 +1384,24 @@ data: {}
         );
         assert_eq!(
             cloud_auth_from_sources(None, Some("env-key"), Some(&stored)).unwrap(),
-            CloudAuth::Basic("env-key".to_owned())
+            CloudAuth::Bearer("env-key".to_owned())
         );
         assert_eq!(
             cloud_auth_from_sources(None, None, Some(&stored)).unwrap(),
             CloudAuth::Bearer("login-token".to_owned())
         );
+        let session = serde_json::from_str::<StoredLogin>(
+            r#"{"accessToken":"eyJhbGciOiJub25lIn0.payload.sig"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cloud_auth_from_sources(None, None, Some(&session)).unwrap(),
+            CloudAuth::Bearer("eyJhbGciOiJub25lIn0.payload.sig".to_owned())
+        );
         let key_only = serde_json::from_str::<StoredLogin>(r#"{"apiKey":"stored-key"}"#).unwrap();
         assert_eq!(
             cloud_auth_from_sources(None, Some("  "), Some(&key_only)).unwrap(),
-            CloudAuth::Basic("stored-key".to_owned())
+            CloudAuth::Bearer("stored-key".to_owned())
         );
         let err = cloud_auth_from_sources(None, None, None).unwrap_err();
         assert!(err.contains("agent login"), "{err}");
@@ -1400,9 +1528,10 @@ data: {}
             let n = sock.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let ok = req.contains("https://github.com/acme/payments")
-                && req.contains("\"startingRef\":\"feature\"")
+                && req.contains("\"baseBranch\":\"feature\"")
                 && req.contains("\"id\":\"grok-4.7\"")
-                && req.contains("\"value\":\"256k\"");
+                && req.contains("\"value\":\"256k\"")
+                && req.contains("StartBackgroundComposerFromSnapshot");
             let body = if ok {
                 r#"{"agent":{"id":"bc-1","url":"https://cursor.com/agents/bc-1"},"run":{"id":"run-1","status":"FINISHED","result":"on the repo"}}"#
             } else {

@@ -87,8 +87,7 @@ pub(crate) fn run_command(session_id: &str, args: &str) -> Result<String, String
     let cwd = std::env::current_dir().ok();
     let repo = cwd.as_deref().and_then(cloud::repo_from_cwd);
     let repo_url = repo.as_ref().map(|repo| repo.url.clone());
-    let api =
-        std::env::var("CURSOR_CLOUD_API").unwrap_or_else(|_| "https://api.cursor.com".to_owned());
+    let api = cloud::cloud_api_base();
     let auth = if matches!(parsed, CloudArgs::Cancel(_)) {
         cloud::resolve_cloud_auth()
     } else {
@@ -104,8 +103,7 @@ pub(crate) fn run_swarm(session_id: &str, args: &str) -> Result<String, String> 
     let parsed = parse_swarm_args(args)?;
     let cwd = std::env::current_dir().ok();
     let repo = cwd.as_deref().and_then(cloud::repo_from_cwd);
-    let api =
-        std::env::var("CURSOR_CLOUD_API").unwrap_or_else(|_| "https://api.cursor.com".to_owned());
+    let api = cloud::cloud_api_base();
     let jobs = process();
     let mut jobs = jobs.lock().unwrap_or_else(|err| err.into_inner());
     match parsed {
@@ -342,7 +340,7 @@ impl CloudJobList {
             })
     }
 
-    /// `&` against this list. Auth is the same `agent login` order as the HTTP client.
+    /// `&` against this list. Auth is the `agent login` session, the same order as the CLI.
     /// Missing Cursor auth returns [`LOGIN_REQUIRED`] and does not open a connection.
     pub(crate) fn ampersand(
         &mut self,
@@ -735,15 +733,8 @@ mod tests {
         if method == "POST" {
             fake.bodies.push(body.to_owned());
         }
-        let parts: Vec<&str> = path
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.first().copied() != Some("v1") || parts.get(1).copied() != Some("agents") {
-            return reply("404 Not Found", "missing");
-        }
-        if parts.len() == 2 && method == "POST" {
+        let rpc = path.rsplit('/').next().unwrap_or("");
+        if method == "POST" && rpc == "StartBackgroundComposerFromSnapshot" {
             fake.next += 1;
             let n = fake.next;
             let id = format!("bc-{n}");
@@ -774,24 +765,16 @@ mod tests {
             fake.agents.insert(id, agent);
             return reply("200 OK", &created);
         }
-        let Some(id) = parts.get(2).copied() else {
-            return reply("404 Not Found", "missing id");
-        };
-        if !fake.agents.contains_key(id) {
-            return reply("404 Not Found", "missing agent");
-        }
-        if parts.len() == 3 && method == "GET" {
-            let agent = fake.agents.get(id).expect("checked");
-            let body = format!(
-                "{{\"id\":\"{id}\",\"url\":\"{}\",\"latestRunId\":\"{}\"}}",
-                agent.url, agent.run_id
-            );
-            return reply("200 OK", &body);
-        }
-        if parts.len() == 4 && method == "POST" && parts.get(3).copied() == Some("runs") {
+        if method == "POST" && rpc == "AddAsyncFollowupBackgroundComposer" {
+            let Some(id) = body_field(body, "bcId") else {
+                return reply("400 Bad Request", "missing bcId");
+            };
+            if !fake.agents.contains_key(&id) {
+                return reply("404 Not Found", "missing agent");
+            }
             fake.next += 1;
             let run_id = format!("run-{}", fake.next);
-            let agent = fake.agents.get_mut(id).expect("checked");
+            let agent = fake.agents.get_mut(&id).expect("checked");
             agent.run_id = run_id;
             if body.contains("add tests") {
                 agent.status = "FINISHED".to_owned();
@@ -803,17 +786,38 @@ mod tests {
             );
             return reply("200 OK", &body);
         }
-        if parts.len() == 5 && method == "GET" && parts.get(3).copied() == Some("runs") {
-            let agent = fake.agents.get(id).expect("checked");
-            return reply("200 OK", &run_body(id, agent));
+        if method == "POST"
+            && (rpc == "ListBackgroundComposers" || rpc == "GetBackgroundComposerConversation")
+        {
+            let Some(id) = body_field(body, "bcId") else {
+                return reply("400 Bad Request", "missing bcId");
+            };
+            let Some(agent) = fake.agents.get(&id) else {
+                return reply("404 Not Found", "missing agent");
+            };
+            return reply("200 OK", &run_body(&id, agent));
         }
-        if parts.len() == 6 && method == "POST" && parts.get(5).copied() == Some("cancel") {
-            let agent = fake.agents.get_mut(id).expect("checked");
+        if method == "POST" && rpc == "PauseBackgroundComposer" {
+            let Some(id) = body_field(body, "bcId") else {
+                return reply("400 Bad Request", "missing bcId");
+            };
+            let Some(agent) = fake.agents.get_mut(&id) else {
+                return reply("404 Not Found", "missing agent");
+            };
             agent.status = "CANCELLED".to_owned();
             agent.result = Some("Stopped.".to_owned());
             return reply("200 OK", &format!("{{\"id\":\"{}\"}}", agent.run_id));
         }
         reply("404 Not Found", "missing route")
+    }
+
+    fn body_field(body: &str, key: &str) -> Option<String> {
+        let marker = format!("\"{key}\":\"");
+        body.split(&marker)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
     }
 
     fn start_fake() -> (String, Arc<Mutex<Fake>>, JoinOnDrop) {
@@ -1007,7 +1011,7 @@ mod tests {
         assert_eq!(
             fake.log
                 .iter()
-                .filter(|line| line.as_str() == "POST /v1/agents")
+                .filter(|line| line.ends_with("StartBackgroundComposerFromSnapshot"))
                 .count(),
             2,
             "{:?}",
@@ -1016,15 +1020,14 @@ mod tests {
         assert!(
             fake.log
                 .iter()
-                .any(|line| line == "POST /v1/agents/bc-1/runs"),
+                .any(|line| line.ends_with("AddAsyncFollowupBackgroundComposer")),
             "{:?}",
             fake.log
         );
         assert!(
             fake.log
                 .iter()
-                .any(|line| line.starts_with("POST /v1/agents/bc-2/runs/")
-                    && line.ends_with("/cancel")),
+                .any(|line| line.ends_with("PauseBackgroundComposer")),
             "{:?}",
             fake.log
         );
@@ -1040,7 +1043,7 @@ mod tests {
             fake.bodies.iter().any(|body| {
                 body.contains("https://github.com/acme/app")
                     && body.contains("refactor the auth module")
-                    && body.contains("\"startingRef\":\"feature\"")
+                    && body.contains("\"baseBranch\":\"feature\"")
             }),
             "{:?}",
             fake.bodies
@@ -1122,7 +1125,7 @@ mod tests {
     }
 
     fn branch_name_from_body(body: &str) -> String {
-        const KEY: &str = "\"branchName\":\"";
+        const KEY: &str = "\"customBranchName\":\"";
         body.split(KEY)
             .nth(1)
             .and_then(|rest| rest.split('"').next())
@@ -1144,15 +1147,8 @@ mod tests {
         if method == "POST" {
             fake.bodies.push(body.to_owned());
         }
-        let parts: Vec<&str> = path
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.first().copied() != Some("v1") || parts.get(1).copied() != Some("agents") {
-            return reply("404 Not Found", "missing");
-        }
-        if parts.len() == 2 && method == "POST" {
+        let rpc = path.rsplit('/').next().unwrap_or("");
+        if method == "POST" && rpc == "StartBackgroundComposerFromSnapshot" {
             fake.next += 1;
             let n = fake.next;
             if fake.fail_create == Some(n) {
@@ -1168,19 +1164,15 @@ mod tests {
             );
             return reply("200 OK", &created);
         }
-        let Some(id) = parts.get(2).copied() else {
-            return reply("404 Not Found", "missing id");
-        };
-        let Some((run_id, branch, running)) = fake.agents.get(id).cloned() else {
-            return reply("404 Not Found", "missing agent");
-        };
-        if parts.len() == 3 && method == "GET" {
-            let body = format!(
-                "{{\"id\":\"{id}\",\"url\":\"https://cursor.com/agents/{id}\",\"latestRunId\":\"{run_id}\"}}"
-            );
-            return reply("200 OK", &body);
-        }
-        if parts.len() == 5 && method == "GET" && parts.get(3).copied() == Some("runs") {
+        if method == "POST"
+            && (rpc == "ListBackgroundComposers" || rpc == "GetBackgroundComposerConversation")
+        {
+            let Some(id) = body_field(body, "bcId") else {
+                return reply("400 Bad Request", "missing bcId");
+            };
+            let Some((run_id, branch, running)) = fake.agents.get(&id).cloned() else {
+                return reply("404 Not Found", "missing agent");
+            };
             let status = if running { "RUNNING" } else { "FINISHED" };
             let pr = if running {
                 String::new()
@@ -1285,7 +1277,7 @@ mod tests {
         assert_eq!(
             fake.log
                 .iter()
-                .filter(|line| line.as_str() == "POST /v1/agents")
+                .filter(|line| line.ends_with("StartBackgroundComposerFromSnapshot"))
                 .count(),
             1,
             "{:?}",
@@ -1334,11 +1326,16 @@ mod tests {
         );
         eprintln!("swarm 8 members: {elapsed:?}");
         let fake = state.lock().unwrap_or_else(|err| err.into_inner());
-        assert_eq!(fake.bodies.len(), 8, "{:?}", fake.log);
+        let prompts: Vec<_> = fake
+            .bodies
+            .iter()
+            .filter(|body| body.contains("fix the docs"))
+            .collect();
+        assert_eq!(prompts.len(), 8, "{:?}", fake.log);
         assert!(
-            fake.bodies.iter().all(|body| body.contains("fix the docs")),
+            prompts.iter().all(|body| body.contains("customBranchName")),
             "{:?}",
-            fake.bodies
+            prompts
         );
     }
 
@@ -1395,7 +1392,7 @@ mod tests {
         assert_eq!(
             fake.log
                 .iter()
-                .filter(|line| line.as_str() == "POST /v1/agents")
+                .filter(|line| line.ends_with("StartBackgroundComposerFromSnapshot"))
                 .count(),
             3,
             "{:?}",
